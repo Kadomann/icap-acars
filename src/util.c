@@ -3,7 +3,7 @@
  * Copyright (c) 2026 ACARS app contributors. */
 #include "util.h"
 
-#ifndef ACARS_HOST            /* on the host the C library provides these */
+#ifndef ACARS_LIBC            /* hosted builds (tests): the C library provides these */
 void *memset(void *d, int c, size_t n)
 {
     unsigned char *p = d;
