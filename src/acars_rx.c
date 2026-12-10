@@ -329,6 +329,7 @@ void acars_dec_init(acars_dec_t *d, acars_blk_cb cb, void *ctx)
 {
     memset(d, 0, sizeof *d);
     d->cb = cb; d->ctx = ctx;
+    d->burst_t = 0x80000000u;
     for (int i = 0; i < ACARS_NDEM; i++) {
         acars_rx_init(&d->rx[i], dec_blk, d);
         d->rx[i].clk = (float)i * (1.5f * M_PIf / ACARS_NDEM);
@@ -340,8 +341,20 @@ void acars_dec_feed(acars_dec_t *d, const int16_t *s, int n)
     while (n > 0) {                                    /* small chunks: block end times are judged per chunk */
         int m = n > 40 ? 40 : n;
         d->nsamp += (uint32_t)m;
-        for (int i = 0; i < ACARS_NDEM; i++) acars_rx_feed(&d->rx[i], s, m);
+        uint32_t sy = 0;
+        for (int i = 0; i < ACARS_NDEM; i++) { acars_rx_feed(&d->rx[i], s, m); sy += d->rx[i].n_sync; }
+        if (sy != d->sync_seen) {                      /* a receiver found SYN SYN SOH */
+            if (d->nsamp - d->burst_t > ACARS_FS / 5) d->n_burst++;
+            d->burst_t = d->nsamp;
+            d->sync_seen = sy;
+        }
         s += m; n -= m;
         if (d->have && d->nsamp - d->pend_t >= DEC_SAME) dec_flush(d);
     }
+}
+
+int acars_dec_busy(const acars_dec_t *d)
+{
+    for (int i = 0; i < ACARS_NDEM; i++) if (d->rx[i].state >= S_TXT && d->rx[i].state <= S_CRC2) return 1;
+    return d->have;
 }

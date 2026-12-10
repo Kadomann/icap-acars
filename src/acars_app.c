@@ -6,16 +6,18 @@
  * 131.450 MHz in Japan / China), start ACARS from MENU > SET > Apps.  The app reads the 8 kHz receive
  * audio, demodulates the 2400 bit/s MSK blocks and shows:
  *
- *   line 0      status: frequency, number of messages / aircraft, level of the last block
+ *   line 0      status: frequency, blocks decoded / bursts found, aircraft, level, audio gaps
  *   lines 1..5  the aircraft heard last: time, flight, registration, label, then distance/bearing
  *               (when a message carried a position and the radio knows its own), else the route
  *   line 6      header of the latest message
  *   line 7      its text, scrolling through the whole message every 2 s
  *
  * Every message also goes to the DECODE screen (icap_decode_out) and to ACARS.TXT in the app folder
- * (the newest ~24 KB are kept).  Aircraft are handed to the radio's RX History (IC-705, firmware with
- * @DVHDR / @DVSD), with the position when one was decoded.  Optional ACARS.CFG, one key=value per line:
- *   rxhist=0|1   RX History hand-over (default 1)
+ * (the newest ~24 KB are kept, written at most every 30 s and never while a block is coming in).
+ * With rxhist=1 aircraft are handed to the radio's RX History (IC-705, firmware with @DVHDR / @DVSD),
+ * with the position when one was decoded.  Optional ACARS.CFG, one key=value per line:
+ *   rxhist=0|1   RX History hand-over (default 0)
+ *   rec=<s>      record the receive audio of the first <s> seconds to ACREC.WAV (max 600) - diagnosis
  *   decode=0|1   lines on the DECODE screen (default 1)
  *   empty=0|1    also list blocks without text (ACK / link tests; default 1)
  *   lat= lon=    own position in decimal degrees when the radio has none (no GPS fix)
@@ -26,9 +28,10 @@
 #include "rxhist.h"
 #include "util.h"
 
-#define VERSION   "ACARS v1.0"
+#define VERSION   "ACARS v1.1"
 #define F_LOG     "ACARS.TXT"
 #define F_CFG     "ACARS.CFG"
+#define F_REC     "ACREC.WAV"
 #define NFLT      24                 /* aircraft remembered                     */
 #define NROWS     5                  /* aircraft rows in the window (lines 1..5) */
 #define COLS      36                 /* characters per window line used         */
@@ -37,7 +40,7 @@
 
 /* ---- state ------------------------------------------------------------------ */
 static acars_dec_t dec;
-static int16_t abuf[256];
+static int16_t abuf[800];          /* 0.1 s, as the SDK decoders read it */
 
 typedef struct {
     char  reg[8], flight[7], label[3], dep[5], arr[5];
@@ -51,11 +54,15 @@ static flight_t flt[NFLT];
 static int nflt;
 
 static struct {
-    int rxhist, decode, empty;
+    int rxhist, decode, empty, rec;
     int has_own; float own_lat, own_lon; int own_from_cfg;
-} cfg = { 1, 1, 1, 0, 0.0f, 0.0f, 0 };
+} cfg = { 0, 1, 1, 0, 0, 0.0f, 0.0f, 0 };
 
 static uint32_t n_msg, n_gap;
+static int      rec_fd = -1;
+static void     rec_audio(const int16_t *s, int n);
+static void     show_status(void);
+static uint32_t rec_left;           /* samples still to record */
 static int      last_lvl = -99;
 static char     freq_txt[16];
 static int      rxh_ok;
@@ -176,7 +183,7 @@ static void log_flush(void)
             if (icap_write(fd, logb + off, m) != (int)m) break;
             off += m;
             int r = icap_audio_read(abuf, (int)(sizeof abuf / sizeof abuf[0]));
-            if (r > 0) acars_dec_feed(&dec, abuf, r);
+            if (r > 0) { rec_audio(abuf, r); acars_dec_feed(&dec, abuf, r); }
         }
         icap_close(fd);
     }
@@ -209,6 +216,9 @@ static void read_cfg(void)
     cfg.rxhist = u_field(b, "rxhist", cfg.rxhist);
     cfg.decode = u_field(b, "decode", cfg.decode);
     cfg.empty  = u_field(b, "empty", cfg.empty);
+    cfg.rec    = u_field(b, "rec", cfg.rec);
+    if (cfg.rec < 0) cfg.rec = 0;
+    if (cfg.rec > 600) cfg.rec = 600;
     char v[24]; float la, lo;
     if (u_field_str(b, "lat", v, sizeof v) > 0 && parse_decimal(v, &la) &&
         u_field_str(b, "lon", v, sizeof v) > 0 && parse_decimal(v, &lo) &&
@@ -248,12 +258,14 @@ static void read_freq(void)
 static void show_status(void)
 {
     char b[48], *p = b;
-    p = u_cpy(p, "ACARS ");
+    /* "131.725 OK 12/15 AC 8 L-10 GAP 3": blocks decoded / bursts found, aircraft, level, audio gaps */
     p = u_cpy(p, freq_txt[0] ? freq_txt : "-");
-    p = u_cpy(p, " M:"); p = u_decw(p, n_msg, 1, '0');
-    p = u_cpy(p, " A:"); p = u_decw(p, (uint32_t)nflt, 1, '0');
+    p = u_cpy(p, " OK "); p = u_decw(p, dec.n_ok, 1, '0');
+    *p++ = '/'; p = u_decw(p, dec.n_burst > dec.n_ok ? dec.n_burst : dec.n_ok, 1, '0');
+    p = u_cpy(p, " AC "); p = u_decw(p, (uint32_t)nflt, 1, '0');
     if (n_msg) { p = u_cpy(p, " L"); p = u_dec(p, last_lvl); }
-    if (n_gap) p = u_cpy(p, " !");
+    if (n_gap) { p = u_cpy(p, " GAP "); p = u_decw(p, n_gap, 1, '0'); }
+    if (rec_fd >= 0) { p = u_cpy(p, " REC"); }
     set_line(0, b);
 }
 
@@ -461,6 +473,33 @@ static void on_block(void *ctx, const acars_blk_t *b)
     if (mq_n < MQ) mq[mq_n++] = *b;
 }
 
+/* ---- audio recording for diagnosis (rec=<s> in ACARS.CFG) ------------------------ */
+static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+
+static void rec_start(void)
+{
+    if (!cfg.rec) return;
+    rec_fd = icap_open(F_REC, ICAP_O_WRITE);
+    if (rec_fd < 0) { rec_fd = -1; return; }
+    rec_left = (uint32_t)cfg.rec * ACARS_FS;
+    uint8_t h[44];
+    memcpy(h, "RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\0\0\0\0\0\0\0\0\x02\0\x10\0data\0\0\0\0", 44);
+    put32(h + 4, 36u + rec_left * 2u);
+    put32(h + 24, ACARS_FS);
+    put32(h + 28, ACARS_FS * 2u);
+    put32(h + 40, rec_left * 2u);
+    icap_write(rec_fd, h, 44);
+}
+
+static void rec_audio(const int16_t *s, int n)
+{
+    if (rec_fd < 0) return;
+    if ((uint32_t)n > rec_left) n = (int)rec_left;
+    if (n > 0 && icap_write(rec_fd, s, (uint32_t)n * 2u) != n * 2) rec_left = 0;
+    else rec_left -= (uint32_t)n;
+    if (!rec_left) { icap_close(rec_fd); rec_fd = -1; show_status(); }
+}
+
 /* ---- main -------------------------------------------------------------------------- */
 int app_main(const struct icap_svc *svc)
 {
@@ -482,6 +521,7 @@ int app_main(const struct icap_svc *svc)
     if (!cfg.own_from_cfg) read_mypos();
     read_freq();
     rxh_ok = cfg.rxhist ? rxh_probe() : 0;
+    rec_start();
     log_load();
     {
         char b[64], *p = u_cpy(b, "--- " VERSION " start ");
@@ -503,6 +543,7 @@ int app_main(const struct icap_svc *svc)
             int r = icap_audio_read(abuf, (int)(sizeof abuf / sizeof abuf[0]));
             if (r == ICAP_E_OVERRUN) { n_gap++; continue; }
             if (r <= 0) break;
+            rec_audio(abuf, r);
             acars_dec_feed(&dec, abuf, r);
             got += r;
             if (mq_n) break;
@@ -516,12 +557,14 @@ int app_main(const struct icap_svc *svc)
         }
         if (now - t_freq >= 2000u) { t_freq = now; read_freq(); show_status(); }
         if (!cfg.own_from_cfg && now - t_pos >= 30000u) { t_pos = now; read_mypos(); }
-        if (rxh_ok && now - t_rxh >= 250u) { t_rxh = now; rxh_poll(now); }
+        int busy = acars_dec_busy(&dec);                 /* inside a block: no SD-card / loader work */
+        if (rxh_ok && !busy && now - t_rxh >= 500u) { t_rxh = now; rxh_poll(now); }
         if (u_strlen(cur_text) > COLS && now - t_scroll >= 2000u) show_ticker(now);
-        if (log_dirty && now - t_logflush >= 5000u) { t_logflush = now; log_flush(); }
-        if (!got) icap_sleep_ms(20);
+        if (log_dirty && !busy && now - t_logflush >= 30000u) { t_logflush = now; log_flush(); }
+        if (!got) icap_sleep_ms(10);
         else icap_yield();
     }
+    if (rec_fd >= 0) icap_close(rec_fd);
     log_add("--- stop");
     log_flush();
     return 0;

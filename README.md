@@ -60,7 +60,7 @@ Gummiantenne gut zu hören, weiter entfernte brauchen eine Außenantenne.
 Das App-Fenster hat 8 Zeilen:
 
 ```
-ACARS 131.725 M:12 A:8 L-10          Frequenz, Nachrichten, Flugzeuge, Pegel der letzten
+131.725 OK 12/15 AC 8 L-10           Frequenz, dekodiert/erkannte Bursts, Flugzeuge, Pegel
 1412 LH0400 D-AIXA  H1    1km 005    Zeit (Funkuhr), Flug, Kennzeichen, Label, dann
 1411 LH0480 D-ABYC  16   11km 316    Entfernung + Peilung (wenn eine Position kam und die
 1411 AF7728 F-GTAE  QQ LFPG>EDDF     eigene bekannt ist), sonst Route, sonst Anzahl (x3)
@@ -70,12 +70,14 @@ ACARS 131.725 M:12 A:8 L-10          Frequenz, Nachrichten, Flugzeuge, Pegel der
 POSN50038E008341,TOBAK,123456,350,   ihr Text, läuft alle 2 s weiter durch die ganze Nachricht
 ```
 
-Ein `!` am Ende der Statuszeile bedeutet, dass Audio-Abtastwerte verloren gingen (Überlauf).
+In der Statuszeile steht `OK 12/15` für 12 fehlerfrei dekodierte Blöcke von 15 erkannten
+Bursts (Synchronisation `SYN SYN SOH` gefunden). Erscheint `GAP n`, gingen n-mal
+Audio-Abtastwerte verloren (Überlauf), `REC` zeigt eine laufende Audioaufnahme (siehe unten).
 
 **DECODE-Bildschirm:** Jede Nachricht erscheint zusätzlich per `icap_decode_out()` als Kopfzeile
 `HHMMSS Kennzeichen Flug Label …` mit dem Text in Zeilen zu 40 Zeichen darunter.
 
-**RX History (ab 20261204v17):** Jedes neu gehörte Flugzeug wird wie bei `APRS.APP` über den
+**RX History (ab 20261204v17, nur mit `rxhist=1`):** Jedes neu gehörte Flugzeug wird wie bei `APRS.APP` über den
 D-STAR-Empfangspfad an die RX History des Funkgeräts übergeben (Rufzeichenfeld = Flugnummer bzw.
 Kennzeichen ohne Bindestrich, Notiz `ACRS`). Enthält eine Nachricht eine Position, folgt eine
 D-PRS-Zeile (APRS-Symbol Großflugzeug, Höhe als `/A=`) – die RX History zeigt dann Entfernung und
@@ -83,7 +85,7 @@ Peilung wie bei einer D-PRS-Station. Solange MAIN in DV ist, wird nichts überge
 
 **Log:** `ACARS.TXT` im App-Ordner enthält alle Nachrichten mit Datum, Uhrzeit, Frequenz, Pegel,
 Text, Route und Position (die neuesten ca. 24 KB; das SDK kennt kein Anhängen, die Datei wird
-deshalb aus dem RAM neu geschrieben, höchstens alle 5 s).
+deshalb aus dem RAM neu geschrieben – höchstens alle 30 s und nie, während ein Block hereinkommt).
 
 ```
 2026-12-09 12:34:29 131.725 L-10 D-AIXA LH0400 H1 D3 M01A (FMS/CMC/printer)
@@ -97,10 +99,32 @@ Optional, eine Zeile `schlüssel=wert` je Einstellung:
 
 | Schlüssel | Standard | Bedeutung |
 |---|---|---|
-| `rxhist=` | `1` | Übergabe an die RX History ein/aus |
+| `rxhist=` | `0` | Übergabe an die RX History ein/aus (experimentell) |
+| `rec=` | `0` | die ersten *n* Sekunden des Empfangsaudios als `ACREC.WAV` (8 kHz, mono) aufnehmen, höchstens 600 – zur Fehlersuche |
 | `decode=` | `1` | Ausgabe auf dem DECODE-Bildschirm ein/aus |
 | `empty=` | `1` | auch Blöcke ohne Text (Quittungen `_d`, Linktests) anzeigen |
 | `lat=` `lon=` | – | eigene Position in Dezimalgrad (z. B. `lat=50.05` `lon=8.57`), wenn das Gerät keine hat; sonst kommt sie aus GPS/manueller Position (`@MYPOS`) |
+
+## Fehlersuche
+
+**Es kommen Bursts an, aber wenige werden dekodiert.** Die Statuszeile zeigt, wo es hakt:
+
+- `OK` deutlich kleiner als die zweite Zahl: Bursts werden gefunden, aber die Prüfsumme stimmt
+  nicht. Das Signal ist zu schwach oder verzerrt: breites AM-Filter (FIL1), NR/NB/Notch aus,
+  AGC ausprobieren, bessere Antenne.
+- Beide Zahlen bleiben klein, obwohl man Bursts hört: Die Synchronisation scheitert. Meist ist
+  das NF-Band zu schmal (2400-Hz-Ton fehlt) oder der Squelch schneidet den Burst-Anfang ab.
+- `GAP` zählt hoch: Audio geht verloren. Dann helfen die Werte unten nicht, bitte melden.
+
+Am meisten hilft eine Aufnahme: `rec=120` in `ACARS.CFG` schreiben, App starten, zwei Minuten
+laufen lassen, danach `ACREC.WAV` aus dem App-Ordner schicken (ca. 1,9 MB). Sie lässt sich am PC
+mit `test/rxtest` dekodieren und zeigt genau, was im 8-kHz-Audio des Funkgeräts ankommt.
+
+**Nach STOP zeigt der Stopp-Button „Stop APRS“.** Das kommt vom Loader der Firmware, nicht von
+dieser App: Steht **MENU › SET › GPS › GPS TX Mode** auf **APRS**, startet der Loader `APRS.APP`
+automatisch, sobald keine andere App läuft – also direkt nach dem Beenden von ACARS. Wer APRS
+nicht braucht, stellt GPS TX Mode auf OFF. Die RX-History-Übergabe dieser App nutzt denselben
+D-STAR-Pfad wie `APRS.APP` und ist deshalb ab v1.1 standardmäßig aus (`rxhist=0`).
 
 ## Was dekodiert wird
 
@@ -172,7 +196,7 @@ sh test/run_tests.sh /pfad/zu/acarsdec/test.wav
 - Test am echten IC-705 (Pegel und NF-Bandbreite des 8-kHz-Empfangsaudios in AM, Laufzeit).
 - RX-History-Übergabe: Die `@DVHDR`-/`@DVSD`-Schnittstelle ist laut SDK bisher nur im Emulator
   getestet; die D-PRS-Prüfsumme (CRC-CCITT über den Text nach dem Komma inkl. CR) ist nach der
-  üblichen D-PRS-Konvention berechnet und am Gerät noch zu bestätigen. Bei Problemen `rxhist=0`.
+  üblichen D-PRS-Konvention berechnet und am Gerät noch zu bestätigen. Deshalb ist sie standardmäßig aus.
 - Mehrblock-Nachrichten (ETB) werden blockweise angezeigt, nicht zusammengesetzt.
 - Keine Touch-Bedienung: Das ICAP-App-Fenster bietet keine Eingaben; eine Detailansicht wie bei
   BI1BIF ersetzt hier der durchlaufende Text in Zeile 7, der DECODE-Bildschirm und das Log.

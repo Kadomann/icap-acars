@@ -58,11 +58,15 @@ typedef struct {
     acars_blk_t pend;                /* best copy of the latest block, passed on after 100 ms */
     uint32_t    pend_t; int have;
     uint32_t    n_ok, n_dup;
+    uint32_t    n_burst;             /* transmissions whose SYN SYN SOH was found (decoded or not) */
+    uint32_t    sync_seen, burst_t;
     acars_blk_cb cb; void *ctx;
 } acars_dec_t;
 
 void acars_dec_init(acars_dec_t *d, acars_blk_cb cb, void *ctx);
 void acars_dec_feed(acars_dec_t *d, const int16_t *s, int n);
+/* 1 while one of the receivers is inside a block (keep SD-card work out of that time) */
+int  acars_dec_busy(const acars_dec_t *d);
 
 /* CRC-16 used by ACARS (reflected 0x8408, init 0) - exported for the tests / encoder */
 uint16_t acars_crc(const uint8_t *p, int n, uint16_t crc);
