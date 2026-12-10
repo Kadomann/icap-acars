@@ -17,6 +17,8 @@
  * With rxhist=1 aircraft are handed to the radio's RX History (IC-705, firmware with @DVHDR / @DVSD),
  * with the position when one was decoded.  Optional ACARS.CFG, one key=value per line:
  *   rxhist=0|1   RX History hand-over (default 0)
+ *   popup=0..3   popup window: 0 off, 1 new aircraft (default), 2 + positions, 3 every message
+ *   emoji=0|1    flag emoji (UTF-8) in popups and DECODE lines - only if the radio font has them
  *   rec=<s>      record the receive audio of the first <s> seconds to ACREC.WAV (max 600) - diagnosis
  *   decode=0|1   lines on the DECODE screen (default 1)
  *   empty=0|1    also list blocks without text (ACK / link tests; default 1)
@@ -26,9 +28,10 @@
 #include "acars_rx.h"
 #include "acars_msg.h"
 #include "rxhist.h"
+#include "country.h"
 #include "util.h"
 
-#define VERSION   "ACARS v1.1"
+#define VERSION   "ACARS v1.2"
 #define F_LOG     "ACARS.TXT"
 #define F_CFG     "ACARS.CFG"
 #define F_REC     "ACREC.WAV"
@@ -43,7 +46,7 @@ static acars_dec_t dec;
 static int16_t abuf[800];          /* 0.1 s, as the SDK decoders read it */
 
 typedef struct {
-    char  reg[8], flight[7], label[3], dep[5], arr[5];
+    char  reg[8], flight[7], label[3], dep[5], arr[5], cc[3];
     char  hhmm[5];
     uint32_t t;                      /* ticks of the last message */
     int   n;                         /* messages heard            */
@@ -54,12 +57,15 @@ static flight_t flt[NFLT];
 static int nflt;
 
 static struct {
-    int rxhist, decode, empty, rec;
+    int rxhist, decode, empty, rec, popup, emoji;
     int has_own; float own_lat, own_lon; int own_from_cfg;
-} cfg = { 0, 1, 1, 0, 0, 0.0f, 0.0f, 0 };
+} cfg = { 0, 1, 1, 0, 1, 0, 0, 0.0f, 0.0f, 0 };
 
 static uint32_t n_msg, n_gap;
 static int      rec_fd = -1;
+static char     pop_txt[8 * 33];    /* popup waiting to be shown (the newest wins) */
+static int      pop_pending;
+static uint32_t t_pop;
 static void     rec_audio(const int16_t *s, int n);
 static void     show_status(void);
 static uint32_t rec_left;           /* samples still to record */
@@ -125,7 +131,7 @@ static char *time_str(char *d, int with_date, int with_sec)
 static char *fmt_deg(char *d, float v, int dec_places)
 {
     if (v < 0) { *d++ = '-'; v = -v; }
-    uint32_t scale = dec_places == 4 ? 10000u : 10u;
+    uint32_t scale = dec_places == 4 ? 10000u : dec_places == 3 ? 1000u : 10u;
     uint32_t x = (uint32_t)(v * (float)scale + 0.5f);
     d = u_decw(d, x / scale, 1, '0');
     *d++ = '.';
@@ -217,6 +223,8 @@ static void read_cfg(void)
     cfg.decode = u_field(b, "decode", cfg.decode);
     cfg.empty  = u_field(b, "empty", cfg.empty);
     cfg.rec    = u_field(b, "rec", cfg.rec);
+    cfg.popup  = u_field(b, "popup", cfg.popup);
+    cfg.emoji  = u_field(b, "emoji", cfg.emoji);
     if (cfg.rec < 0) cfg.rec = 0;
     if (cfg.rec > 600) cfg.rec = 600;
     char v[24]; float la, lo;
@@ -286,7 +294,7 @@ static void show_flights(void)
             p = u_cpy(p, f->hhmm); *p++ = ' ';
             char *c = p; p = u_cpy(p, f->flight[0] ? f->flight : "-"); p = u_pad(p, c, 6); *p++ = ' ';
             c = p; p = u_cpy(p, f->reg[0] ? f->reg : "-"); p = u_pad(p, c, 7); *p++ = ' ';
-            p = u_cpy(p, f->label); *p++ = ' ';
+            p = u_cpy(p, f->cc[0] ? f->cc : "--"); *p++ = ' ';
             if (f->has_pos && cfg.has_own) {
                 p = u_decw(p, (uint32_t)f->km, 4, ' '); p = u_cpy(p, "km ");
                 p = u_decw(p, (uint32_t)f->brg, 3, '0');
@@ -353,6 +361,64 @@ static void decode_lines(const char *head, const char *text)
     }
 }
 
+/* popup: 7 lines of at most 31 characters - flight data first, then as much text as fits */
+#define PW 31
+static char *pop_line(char *p, int *nl, const char *s)
+{
+    if (*nl >= 7 || !s[0]) return p;
+    if (*nl) *p++ = '\n';
+    int k = 0;
+    while (s[k] && k < PW) { *p++ = s[k]; k++; }
+    *p = 0;
+    (*nl)++;
+    return p;
+}
+
+static void make_popup(const acars_msg_t *m, const country_t *c, const char *dep, const char *arr, const acars_pos_t *pos)
+{
+    char l[64], *q, *p = pop_txt, hm[12];
+    int nl = 0;
+    pop_txt[0] = 0;
+    q = u_cpy(l, m->flight[0] ? m->flight : "-"); *q++ = ' '; *q++ = ' ';
+    q = u_cpy(q, m->reg[0] ? m->reg : "-");
+    if (c->iso[0]) { *q++ = ' '; *q++ = ' '; q = u_cpy(q, c->iso); }
+    if (cfg.emoji && c->iso[0]) { *q++ = ' '; q = flag_emoji(q, c->iso); }
+    p = pop_line(p, &nl, l);
+    time_str(hm, 0, 1);
+    q = u_cpy(l, c->name[0] ? c->name : "country ?"); *q++ = ' '; *q++ = ' '; u_cpy(q, hm);
+    p = pop_line(p, &nl, l);
+    q = u_cpy(l, "Label "); q = u_cpy(q, m->label);
+    const char *d = acars_label_name(m->label);
+    if (*d) { *q++ = ' '; q = u_cpy(q, d); }
+    p = pop_line(p, &nl, l);
+    if (dep || arr) {
+        q = u_cpy(l, "Route "); q = u_cpy(q, dep && dep[0] ? dep : "?"); q = u_cpy(q, " > "); u_cpy(q, arr && arr[0] ? arr : "?");
+        p = pop_line(p, &nl, l);
+    }
+    if (pos) {
+        q = fmt_deg(l, pos->lat < 0 ? -pos->lat : pos->lat, 3); *q++ = pos->lat < 0 ? 'S' : 'N'; *q++ = ' ';
+        q = fmt_deg(q, pos->lon < 0 ? -pos->lon : pos->lon, 3); *q++ = pos->lon < 0 ? 'W' : 'E'; *q = 0;
+        if (pos->alt_ft >= 0) { q = u_cpy(q, " FL"); q = u_decw(q, (uint32_t)((pos->alt_ft + 50) / 100), 3, '0'); }
+        p = pop_line(p, &nl, l);
+        if (cfg.has_own) {
+            float km; int brg;
+            geo_dist_brg(cfg.own_lat, cfg.own_lon, pos->lat, pos->lon, &km, &brg);
+            q = u_decw(l, (uint32_t)(km + 0.5f), 1, '0'); q = u_cpy(q, " km  ");
+            q = u_decw(q, (uint32_t)brg, 3, '0'); u_cpy(q, " deg");
+            p = pop_line(p, &nl, l);
+        }
+    }
+    /* the rest: message text, line breaks as blanks */
+    const char *t = m->text;
+    while (*t && nl < 7) {
+        int k = 0;
+        while (*t && k < PW) { l[k++] = *t == '\n' ? ' ' : *t; t++; }
+        l[k] = 0;
+        p = pop_line(p, &nl, l);
+    }
+    pop_pending = 1;
+}
+
 static void handle_block(const acars_blk_t *blk, uint32_t now)
 {
     acars_msg_t m;
@@ -369,14 +435,18 @@ static void handle_block(const acars_blk_t *blk, uint32_t now)
     int has_pos = acars_msg_position(&m, &pos);
     char dep[5], arr[5];
     int has_route = acars_msg_route(&m, dep, arr);
+    country_t cty = reg_country(m.reg);
+    int new_ac = 0;
 
     /* aircraft table */
     if (m.reg[0] || m.flight[0]) {
         flight_t *f = flight_get(&m);
         if (m.flight[0]) u_ncpy(f->flight, m.flight, 6);
         u_ncpy(f->label, m.label, 2);
+        u_ncpy(f->cc, cty.iso, 2);
         time_str(f->hhmm, 0, 0);
         f->t = now; f->n++;
+        new_ac = f->n == 1;
         if (has_route) { if (dep[0]) u_cpy(f->dep, dep); if (arr[0]) u_cpy(f->arr, arr); }
         if (has_pos) {
             f->has_pos = 1; f->lat = pos.lat; f->lon = pos.lon;
@@ -397,7 +467,8 @@ static void handle_block(const acars_blk_t *blk, uint32_t now)
     if (freq_txt[0]) { p = u_cpy(p, freq_txt); *p++ = ' '; }
     p = u_cpy(p, "L"); p = u_dec(p, m.lvl_db);
     if (m.fixed) { p = u_cpy(p, " fix"); p = u_decw(p, (uint32_t)m.fixed, 1, '0'); }
-    *p++ = ' '; u_cpy(p, head);
+    *p++ = ' '; p = u_cpy(p, head);
+    if (cty.iso[0]) { p = u_cpy(p, " ["); p = u_cpy(p, cty.iso); *p++ = ' '; p = u_cpy(p, cty.name); *p++ = ']'; *p = 0; }
     log_add(line);
     if (m.text[0]) {
         /* text, CR/LF of the message kept as separate log lines */
@@ -437,7 +508,9 @@ static void handle_block(const acars_blk_t *blk, uint32_t now)
         p = d;
         for (const char *s = hm; *s; s++) if (*s != ':') *p++ = *s;
         *p++ = ' ';
-        u_ncpy(p, head, 120);
+        if (cfg.emoji && cty.iso[0]) { p = flag_emoji(p, cty.iso); *p++ = ' '; }
+        p = u_cpy(p, cty.iso[0] ? cty.iso : "--"); *p++ = ' ';
+        u_ncpy(p, head, 110);
         decode_lines(d, m.text);
     }
 
@@ -463,6 +536,9 @@ static void handle_block(const acars_blk_t *blk, uint32_t now)
         cur_off = 0;
         show_ticker(now);
     }
+    int worth = m.text[0] || has_pos || has_route;     /* no popup for a bare ACK / link test */
+    if (worth && ((cfg.popup >= 1 && new_ac) || (cfg.popup >= 2 && has_pos) || cfg.popup >= 3))
+        make_popup(&m, &cty, has_route ? dep : 0, has_route ? arr : 0, has_pos ? &pos : 0);
     show_flights();
     show_status();
 }
@@ -533,7 +609,11 @@ int app_main(const struct icap_svc *svc)
     show_status();
     show_flights();
     set_line(6, cfg.has_own ? "own position known" : "no own position (GPS / ACARS.CFG)");
-    set_line(7, rxh_ok ? "RX History hand-over on" : "");
+    {
+        char mname[8];
+        if (icap_mode(mname, sizeof mname) > 0) set_line(7, "started as decoder mode ACAR");
+        else set_line(7, rxh_ok ? "RX History hand-over on" : "");
+    }
 
     uint32_t t_freq = icap_ticks(), t_pos = t_freq, t_rxh = t_freq;
     t_logflush = t_freq; t_scroll = t_freq;
@@ -560,6 +640,11 @@ int app_main(const struct icap_svc *svc)
         int busy = acars_dec_busy(&dec);                 /* inside a block: no SD-card / loader work */
         if (rxh_ok && !busy && now - t_rxh >= 500u) { t_rxh = now; rxh_poll(now); }
         if (u_strlen(cur_text) > COLS && now - t_scroll >= 2000u) show_ticker(now);
+        if (pop_pending && !busy && now - t_pop >= 1000u) {
+            t_pop = now;
+            int r = icap_popup(pop_txt);                 /* ICAP_E_BUSY: the last one is still open */
+            if (r != ICAP_E_BUSY) pop_pending = 0;
+        }
         if (log_dirty && !busy && now - t_logflush >= 30000u) { t_logflush = now; log_flush(); }
         if (!got) icap_sleep_ms(10);
         else icap_yield();

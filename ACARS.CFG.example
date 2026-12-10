@@ -1,4 +1,6 @@
 rxhist=0
 decode=1
 empty=1
+popup=1
+emoji=0
 rec=0

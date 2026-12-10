@@ -8,7 +8,7 @@ B=build/test; mkdir -p $B
 CC=${CC:-gcc}
 $CC -O2 -Wall -DACARS_HOST -DACARS_LIBC -Isrc test/rxtest.c src/acars_rx.c src/acars_msg.c src/util.c -o $B/rxtest -lm
 $CC -O2 -Wall -DACARS_HOST -DACARS_LIBC -Isrc -Isdk test/emu.c src/acars_app.c src/acars_rx.c src/acars_msg.c \
-    src/rxhist.c src/util.c -o $B/emu -lm
+    src/rxhist.c src/country.c src/util.c -o $B/emu -lm
 fail=0
 check() {   # file expected-blocks
     got=$($B/rxtest "$1" | tail -1 | sed 's/blocks=\([0-9]*\).*/\1/')

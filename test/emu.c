@@ -124,7 +124,21 @@ static int e_aread(int16_t *buf, int n)
 }
 static int e_rate(void) { return 8000; }
 static void e_dec(const char *s) { printf("DECODE %s\n", s); }
-static int e_mode(char *b, int m) { (void)b; (void)m; return 0; }
+static int asmode;
+static int e_mode(char *b, int m) { if (!asmode || m < 5) return 0; strcpy(b, "ACAR"); return 4; }
+static uint32_t pop_until;
+static int e_popup(const char *t)
+{
+    if (vt < pop_until) return ICAP_E_BUSY;           /* the owner closes a popup after 3 s */
+    pop_until = vt + 3000;
+    printf("[%7.2f] POPUP\n", vt / 1000.0);
+    for (const char *l = t; *l; ) {
+        const char *e = strchr(l, '\n'); int n = e ? (int)(e - l) : (int)strlen(l);
+        printf("    |%-31.*s|\n", n, l);
+        l += n; if (*l) l++;
+    }
+    return 0;
+}
 
 int main(int argc, char **argv)
 {
@@ -134,6 +148,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-nopos")) nopos = 1;
         else if (!strcmp(argv[i], "-old")) oldfw = 1;
         else if (!strcmp(argv[i], "-v")) verbose = 1;
+        else if (!strcmp(argv[i], "-mode")) asmode = 1;
         else wav = argv[i];
     }
     if (!wav) { fprintf(stderr, "usage: emu file.wav [-d dir] [-nopos] [-old] [-v]\n"); return 2; }
@@ -157,7 +172,7 @@ int main(int argc, char **argv)
     svc.heap_base = (uint32_t)(uintptr_t)heap; svc.heap_size = sizeof heap;   /* 32-bit ABI field */
     if ((uintptr_t)heap > 0xffffffffu) { svc.heap_base = 0; svc.heap_size = 0; }  /* 64-bit host: no heap */
     svc.clock_now = e_clock; svc.audio_read = e_aread; svc.audio_rate = e_rate; svc.decode_out = e_dec;
-    svc.mode = e_mode;
+    svc.mode = e_mode; svc.popup = e_popup;
     int r = app_main(&svc);
     printf("---- window at end (app returned %d, %.1f s virtual) ----\n", r, vt / 1000.0);
     for (int i = 0; i < 8; i++) printf("|%-36s|\n", lines[i]);

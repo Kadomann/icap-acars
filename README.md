@@ -61,11 +61,11 @@ Das App-Fenster hat 8 Zeilen:
 
 ```
 131.725 OK 12/15 AC 8 L-10           Frequenz, dekodiert/erkannte Bursts, Flugzeuge, Pegel
-1412 LH0400 D-AIXA  H1    1km 005    Zeit (Funkuhr), Flug, Kennzeichen, Label, dann
-1411 LH0480 D-ABYC  16   11km 316    Entfernung + Peilung (wenn eine Position kam und die
-1411 AF7728 F-GTAE  QQ LFPG>EDDF     eigene bekannt ist), sonst Route, sonst Anzahl (x3)
-1410 LX0016 HB-JNA  B6 1194km 279
-1409 -      G-EUUA  _d x1
+1412 LH0400 D-AIXA  DE    1km 005    Zeit (Funkuhr), Flug, Kennzeichen, Land, dann
+1411 LH0480 D-ABYC  DE   11km 316    Entfernung + Peilung (wenn eine Position kam und die
+1411 AF7728 F-GTAE  FR LFPG>EDDF     eigene bekannt ist), sonst Route, sonst Anzahl (x3)
+1410 LX0016 HB-JNA  CH 1194km 279
+1409 -      G-EUUA  GB x1
 1412 LH0400 D-AIXA H1 D3 M01A (FMS   Kopf der letzten Nachricht
 POSN50038E008341,TOBAK,123456,350,   ihr Text, läuft alle 2 s weiter durch die ganze Nachricht
 ```
@@ -74,8 +74,40 @@ In der Statuszeile steht `OK 12/15` für 12 fehlerfrei dekodierte Blöcke von 15
 Bursts (Synchronisation `SYN SYN SOH` gefunden). Erscheint `GAP n`, gingen n-mal
 Audio-Abtastwerte verloren (Überlauf), `REC` zeigt eine laufende Audioaufnahme (siehe unten).
 
-**DECODE-Bildschirm:** Jede Nachricht erscheint zusätzlich per `icap_decode_out()` als Kopfzeile
-`HHMMSS Kennzeichen Flug Label …` mit dem Text in Zeilen zu 40 Zeichen darunter.
+**Land:** Aus dem Kennzeichen (ICAO-Nationalitätszeichen: `D-` Deutschland, `F-` Frankreich,
+`N…` USA, `B-H…` Hongkong usw., rund 130 Länder) bestimmt die App das Registrierungsland und zeigt
+es als ISO-Kürzel (`DE`, `FR`, `CH` …) in der Liste, im Popup (mit Landesname), auf dem
+DECODE-Bildschirm und im Log. Echte Flaggenbilder sind nicht möglich: Die ICAP-Schnittstelle kann
+nur Text ausgeben, keine Grafik. Mit `emoji=1` setzt die App zusätzlich das Unicode-Flaggen-Emoji
+(z. B. 🇩🇪) in Popups und DECODE-Zeilen – ob es erscheint, hängt davon ab, ob die Schrift des
+Funkgeräts diese Zeichen enthält (eher nicht; dann bitte wieder `emoji=0`).
+
+**Popup:** Bei jedem neu gehörten Flugzeug, dessen Nachricht Text, Route oder Position enthält,
+öffnet die App das Meldungsfenster des Funkgeräts (7 Zeilen × 31 Zeichen, Taste CLOSE):
+
+```
+LH0400  D-AIXA  DE
+Germany  14:12:05
+Label H1 FMS/CMC/printer
+50.063N 8.568E FL350
+11 km  316 deg
+POSN50038E008341,TOBAK,123456,3
+50,ROBEN,124500,,M45,24010,190
+```
+
+Solange ein Popup offen ist, wartet das nächste (es wird immer das neueste gezeigt). Mit `popup=`
+lässt sich das einstellen (siehe unten).
+
+**DECODE-Bildschirm:** Jede Nachricht geht per `icap_decode_out()` dorthin, als Kopfzeile
+`HHMMSS DE D-AIXA LH0400 H1 …` mit dem Text in Zeilen zu 40 Zeichen darunter. Sichtbar ist dieser
+Bildschirm nur, wenn die App als **Decoder-Modus** läuft. Dafür meldet sich `ACARS.APP` als Modus
+**ACAR** an (`--mode ACAR:keep`): Auf dem MODE-Bildschirm schaltet die RTTY-Taste dann
+RTTY → RTTY-R → ACAR → RTTY. Mit `:keep` soll der Loader die Betriebsart des Funkgeräts nicht
+ändern. **Ungeklärt und am Gerät auszuprobieren:** ob das Gerät dabei in AM bleibt und ob der
+DECODE-Bildschirm aufgeht – das SDK beschreibt nur Modi, die auf USB-D umschalten, und ein
+Moduswechsel beendet eine so gestartete App. Klappt es nicht, startet man ACARS wie bisher über
+das Apps-Menü (Fenster + Popups). Wer den zusätzlichen Eintrag auf der RTTY-Taste nicht will, baut
+mit `ACARS_MODE="" sh build.sh`.
 
 **RX History (ab 20261204v17, nur mit `rxhist=1`):** Jedes neu gehörte Flugzeug wird wie bei `APRS.APP` über den
 D-STAR-Empfangspfad an die RX History des Funkgeräts übergeben (Rufzeichenfeld = Flugnummer bzw.
@@ -102,6 +134,8 @@ Optional, eine Zeile `schlüssel=wert` je Einstellung:
 | `rxhist=` | `0` | Übergabe an die RX History ein/aus (experimentell) |
 | `rec=` | `0` | die ersten *n* Sekunden des Empfangsaudios als `ACREC.WAV` (8 kHz, mono) aufnehmen, höchstens 600 – zur Fehlersuche |
 | `decode=` | `1` | Ausgabe auf dem DECODE-Bildschirm ein/aus |
+| `popup=` | `1` | Popup: `0` aus, `1` neues Flugzeug, `2` zusätzlich jede Position, `3` jede Nachricht |
+| `emoji=` | `0` | Flaggen-Emoji in Popups und DECODE-Zeilen (nur wenn die Schrift des Geräts sie hat) |
 | `empty=` | `1` | auch Blöcke ohne Text (Quittungen `_d`, Linktests) anzeigen |
 | `lat=` `lon=` | – | eigene Position in Dezimalgrad (z. B. `lat=50.05` `lon=8.57`), wenn das Gerät keine hat; sonst kommt sie aus GPS/manueller Position (`@MYPOS`) |
 
@@ -151,7 +185,7 @@ D-STAR-Pfad wie `APRS.APP` und ist deshalb ab v1.1 standardmäßig aus (`rxhist=
 - **Fehlerkorrektur:** ungerade Parität je Zeichen und CRC-16 (CCITT, reflektiert). Bis zu zwei
   Zeichen mit Paritätsfehler werden über Syndrome repariert (CRC muss danach exakt stimmen), ohne
   Paritätsfehler ein Doppelbitfehler in einem Zeichen bzw. ein Einzelbitfehler im CRC.
-- **Ressourcen:** ca. 21 KB Code + 21 KB BSS + 8 KB Stack im App-Fenster (80 KB beim IC-705), das
+- **Ressourcen:** ca. 29 KB Code + 22 KB BSS + 8 KB Stack im App-Fenster (80 KB beim IC-705), das
   Log im Heap des Loaders; Rechenlast ca. 1 MFLOP/s, kein Speicher wird dynamisch angelegt.
 - Freestanding C ohne libc, nur gegen `icap.h` gebaut.
 
@@ -173,7 +207,7 @@ Benötigt `arm-none-eabi-gcc` und Python 3.
 sh build.sh
 ```
 
-Ergebnis: `ACARS.APP` (ABI 3, nur IC-705, Hintergrund-App). Die benötigten SDK-Dateien
+Ergebnis: `ACARS.APP` (ABI 3, nur IC-705, Hintergrund-App, Decoder-Modus `ACAR`). Die benötigten SDK-Dateien
 (`icap.h`, `app.ld`, `icap_start.S`, `mkapp.py`, MIT-Lizenz) liegen in `sdk/`
 (Stand icap-sdk `a955722`).
 
@@ -189,7 +223,8 @@ sh test/run_tests.sh /pfad/zu/acarsdec/test.wav
 - `test/emu.c` ist ein Ersatz-Loader: Er führt `app_main()` der echten App am PC aus (virtuelle Uhr,
   Audio aus WAV, virtuelle Dateien `@FREQ`, `@MYPOS`, `@RADIO`, `@DVHDR`, `@DVSD`) und zeigt
   Fensterzeilen, DECODE-Zeilen und RX-History-Übergaben. `-old` simuliert Firmware ohne v17-Dateien,
-  `-nopos` ein Gerät ohne Position, `-v` jede Fensteränderung.
+  `-nopos` ein Gerät ohne Position, `-mode` den Start als Decoder-Modus, `-v` jede Fensteränderung;
+  Popups werden ebenfalls ausgegeben.
 
 ## Offene Punkte
 
